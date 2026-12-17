@@ -1,3 +1,67 @@
+"""Convert Indra OCR JSONL into editable Word tables.
+Usage: python indra_jsonl_to_docx.py input.jsonl output.docx
+Dependencies: python-docx beautifulsoup4
+"""
+import argparse
+import json
+import re
+from pathlib import Path
+from bs4 import BeautifulSoup, NavigableString, Tag
+from docx import Document
+from docx.shared import Inches, Pt, RGBColor
+from docx.enum.table import WD_TABLE_ALIGNMENT, WD_CELL_VERTICAL_ALIGNMENT
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+
+
+def soup(html):
+    return BeautifulSoup(html or '', 'html.parser')
+
+
+def tables_in(html):
+    return [t for t in soup(html).find_all('table') if t.find_parent('table') is None]
+
+
+def table_grid(table):
+    """Resolve HTML spans to a rectangular grid before touching Word XML."""
+    rows = [r for r in table.find_all('tr') if r.find_parent('table') is table]
+    if not rows:
+        raise ValueError('Table has no rows')
+    used, placements = set(), []
+    for r, row in enumerate(rows):
+        c = 0
+        for cell in row.find_all(['td', 'th'], recursive=False):
+            while (r, c) in used:
+                c += 1
+            rs, cs = int(cell.get('rowspan', 1)), int(cell.get('colspan', 1))
+            if rs < 1 or cs < 1 or r + rs > len(rows) or cs > 200:
+                raise ValueError(f'Invalid span at row {r+1}, column {c+1}')
+            area = {(i, j) for i in range(r, r+rs) for j in range(c, c+cs)}
+            if area & used:
+                raise ValueError(f'Overlapping cells at row {r+1}, column {c+1}')
+            used.update(area)
+            placements.append((r, c, rs, cs, cell))
+            c += cs
+    if not used:
+        raise ValueError('Table has no cells')
+    ncols = max(c for _, c in used) + 1
+    if ncols > 200:
+        raise ValueError('Too many columns')
+    return len(rows), ncols, placements
+
+
+def inline(paragraph, node, bold=False, italic=False):
+    if isinstance(node, NavigableString):
+        # HTML source indentation is not a visual line break.
+        text = re.sub(r'[\t\r\n ]+', ' ', str(node))
+        if text:
+            run = paragraph.add_run(text)
+            run.bold, run.italic = bold, italic
+    elif isinstance(node, Tag):
+        if node.name in ('script', 'style'):
+            return
+        if node.name == 'br':
+            paragraph.add_run().add_break()
         else:
             for child in node.children:
                 inline(paragraph, child, bold or node.name in ('b','strong'), italic or node.name in ('i','em'))
